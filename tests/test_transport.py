@@ -104,6 +104,10 @@ def run(argv, api_key="sk-test-1234567890abcdef", env=None):
         "DSSEARCH_CACHE": "0",
         "DSSEARCH_CACHE_DIR": CACHE,
         "DSSEARCH_STATE": STATE,
+        # A host-level proxy env (http_proxy without NO_PROXY) would send the
+        # loopback stub to the proxy; the tests must not depend on the shell.
+        "no_proxy": "127.0.0.1,localhost",
+        "NO_PROXY": "127.0.0.1,localhost",
     }
     environment.update(env or {})
     with mock.patch.object(dssearch, "STATE_FILE", STATE), \

@@ -1,6 +1,6 @@
 ---
 name: deepseek-search
-description: Search the live web with DeepSeek's Search API, or read a single page as Markdown with its Fetch API, through the bundled `dssearch` script. Use when a question depends on facts that change (releases, versions, prices, dates, "latest"/"current"), when you want several independent sources instead of one page, when you need site-/language-/date-restricted results, or when you already have a URL and want its readable text without a browser.
+description: Search the live web (pages or images) with DeepSeek's Search API, or read a single page as Markdown with its Fetch API, through the bundled `dssearch` script. Use when a question depends on facts that change (releases, versions, prices, dates, "latest"/"current"), when you want several independent sources instead of one page, when you need site-/language-/date-restricted results, when you want images (text-to-image, image-to-image, or a crop search), or when you already have a URL and want its readable text without a browser.
 allowed-tools:
   - Bash
 ---
@@ -46,6 +46,31 @@ dssearch.py search "query" --no-cache      # force a fresh request
 dssearch.py search "query" --empty-exit 0  # if your shell renders exit 6 as a failure
 ```
 
+Query may be up to 10000 characters (not all whitespace).
+
+## Image search
+
+Search for images — or by an image. The API has three types: `text` (default),
+`text_to_image` (search by description), `image_to_image` (search by an image).
+
+```bash
+dssearch.py search "DeepSeek V4 release poster" --type text_to_image -n 5
+dssearch.py search "same style poster" --image-url https://example.com/q.webp
+dssearch.py search --image ./query.png -n 5                       # local file → base64
+dssearch.py search --image ./query.png --region 0.15,0.10,0.85,0.90  # crop, relative 0..1
+```
+
+- `--image-url` / `--image` imply `--type image_to_image`; use **exactly one** of them.
+  For text_to_image pass a query only — an image there is a usage error.
+- For image_to_image the text query is optional (auxiliary hint).
+- Each result has an `image` object: `image.url` (a temporary DeepSeek link, usable in `<img>`,
+  no API key, **expires after 7 days** — opaque string, do not edit), `thumbnail_url`,
+  `originurl`, `image_alt`. Output prints them as `image:` / `thumb:` / `origin:` / `alt:` lines.
+- With `-c` the `content` is a list of text/image segments; rendered as text with
+  `[image: alt] url` markers.
+- Limits checked locally before any request: JPEG/PNG/GIF/WebP, ≤ 32 MiB decoded,
+  `--image-url` ≤ 8192 chars and http(s) only, region in 0..1 with x_max > x_min.
+
 Identical searches within 5 minutes are served from cache (`--cache-ttl`), so a repeated query
 costs nothing. Only non-empty results are cached.
 
@@ -78,7 +103,7 @@ sites (Reuters and AP article pages among them) while the search index still has
 ## Reading results
 
 - `rerank_score` ≥ 1.5 = high quality; `authority` ≥ 3 = highly authoritative. Prefer both high.
-- `date` is the publication time (UTC). Check it before calling anything "current".
+- `date` is the publication time (RFC 3339, UTC+8). Check it before calling anything "current".
 - `summary` is written for a model (600–800 chars); `snippet` is for UI.
 - Empty `results` is a **success** (exit 6), not a failure. Rephrase, or drop operators.
 - When citing, give the title and the link, and note the date.
@@ -91,8 +116,11 @@ sites (Reuters and AP article pages among them) while the search index still has
 `--empty-exit 0` if the caller cannot distinguish.
 
 - **3**: the key or the account balance is the problem. Report it; **do not retry with another key**.
-- **4**: account-wide 5 QPS for search, 5 for fetch. Wait a few seconds, retry once.
+- **4**: account-wide rate limit (search: 100 QPS, text and image share it). Wait a few seconds, retry once.
 - **7**: the machine may need a proxy — `--proxy http://127.0.0.1:7897` (or whatever the user has).
+
+A 400 `Content Exists Risk` means the query image was blocked by content review — don't retry
+with the same image. 503 (image preprocessing busy) and 504 are retried automatically.
 
 ## Never change the endpoint
 
@@ -103,9 +131,11 @@ to another host. If a real proxy is needed, ask the user first.
 
 ## Cost discipline
 
-$0.75 per 1000 **successful** requests, billed per request regardless of `count`.
+$0.75 per 1000 **successful** requests, billed per request regardless of `count`
+(text and image search share the price).
 So ask for 5–10 results in one call instead of several narrow calls, and don't `fetch` a page
-whose `summary` already answers the question. Failed / empty / timed-out calls are free.
+whose `summary` already answers the question. Failed / empty / timed-out calls are free, and an
+image search whose query image is invalid or unavailable is not billed either.
 
 ## Don't
 

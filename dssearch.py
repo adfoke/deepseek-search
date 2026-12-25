@@ -6,6 +6,8 @@ results without a browser and without parsing HTML.
 
     dssearch search "DeepSeek V4 release" -n 5
     dssearch search 'foo site:github.com lang:en after:2025'
+    dssearch search "poster" --type text_to_image
+    dssearch search "same style" --image-url https://example.com/a.png
     dssearch fetch https://example.com/article
     dssearch doctor --probe
 
@@ -22,6 +24,7 @@ Only the Python standard library is used (Python 3.9+).
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import json
 import os
@@ -34,7 +37,7 @@ import urllib.parse
 import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 
 DEFAULT_BASE_URL = "https://api.deepseek.com"
 DEFAULT_TIMEOUT = 30.0
@@ -42,8 +45,14 @@ DEFAULT_RETRIES = 2
 # Wall clock budget for one call, retries and backoff included. 2 attempts at a
 # 30s timeout would otherwise be able to block a caller for over a minute.
 DEFAULT_DEADLINE = 45.0
-MAX_QUERY_CHARS = 128
+# The API accepts 1..10000 Unicode characters for query and ori_question.
+MAX_QUERY_CHARS = 10000
 MAX_COUNT = 50
+# Image search limits (text_to_image / image_to_image).
+SEARCH_TYPES = ("text", "text_to_image", "image_to_image")
+MAX_IMAGE_BYTES = 32 * 1024 * 1024  # decoded query image
+MAX_IMAGE_URL_CHARS = 8192
+MAX_REQUEST_BYTES = 48 * 1024 * 1024
 
 # The bearer token may only ever be delivered to DeepSeek's own endpoint. A
 # --base-url accepted from a prompt is a key-exfiltration path: an injected
@@ -223,8 +232,17 @@ def _error_message(body: bytes) -> str:
 
 
 def _status_to_error(status: int, message: str, what: str) -> DsError:
-    if status in (401, 402, 403):
+    if status == 402:
+        return DsError(
+            "%s: insufficient balance - %s (top up the account before retrying)"
+            % (what, message or "top up the account"),
+            EXIT_AUTH,
+            status,
+        )
+    if status in (401, 403):
         return DsError("%s: %s" % (what, message or "unauthorized"), EXIT_AUTH, status)
+    if status == 413:
+        return DsError("%s: request body too large - %s" % (what, message), EXIT_USAGE, status)
     if status == 429:
         return DsError("%s: rate limited - %s" % (what, message), EXIT_RATE_LIMIT, status)
     if status == 404:
@@ -249,7 +267,7 @@ def call_api(
         "Authorization": "Bearer " + api_key,
         "Content-Type": "application/json",
         "Accept": "application/json",
-        "User-Agent": "dssearch/1.0 (+alma)",
+        "User-Agent": "dssearch/" + VERSION + " (+alma)",
     }
     what = "DeepSeek %s" % endpoint
     attempts = max(1, retries)
@@ -493,6 +511,48 @@ def _clip(text: str, limit: int) -> str:
     return text
 
 
+def _content_text(content: Any, unescape: bool = True) -> str:
+    """Page content. Text search returns one string; image search returns
+    interleaved {"type":"text"} / {"type":"image"} segments."""
+    if isinstance(content, str):
+        return unescape_markdown(content) if unescape else content
+    if not isinstance(content, list):
+        return ""
+    parts: List[str] = []
+    for segment in content:
+        if not isinstance(segment, dict):
+            continue
+        if segment.get("type") == "text":
+            text = str(segment.get("text") or "")
+            parts.append(unescape_markdown(text) if unescape else text)
+        elif segment.get("type") == "image":
+            alt = str(segment.get("img_alt") or "")
+            img = str(segment.get("img_url") or "")
+            label = "[image%s]" % (": " + alt if alt else "")
+            parts.append(label + (" " + img if img else ""))
+    return "\n".join(parts)
+
+
+def _format_image(image: Any) -> List[str]:
+    """The matching image of an image-search result, one field per line."""
+    if not isinstance(image, dict) or not image:
+        return []
+    lines: List[str] = []
+    url = image.get("url") or ""
+    origin = image.get("originurl") or ""
+    thumb = image.get("thumbnail_url") or ""
+    alt = image.get("image_alt") or ""
+    if url:
+        lines.append("   image: " + str(url))
+    if thumb and thumb != url:
+        lines.append("   thumb: " + str(thumb))
+    if origin and origin != url:
+        lines.append("   origin: " + str(origin))
+    if alt:
+        lines.append("   alt: " + str(alt))
+    return lines
+
+
 def format_search(
     result: Dict[str, Any],
     max_summary: int = 800,
@@ -509,6 +569,7 @@ def format_search(
         if isinstance(score, (int, float)):
             head += "  [score %.2f]" % score
         lines = [head, "   " + (item.get("url") or "")]
+        lines.extend(_format_image(item.get("image")))
         meta = []
         if item.get("date"):
             meta.append(str(item["date"]))
@@ -522,12 +583,11 @@ def format_search(
         summary = item.get("summary") or item.get("snippet") or ""
         if summary:
             lines.append("   " + _clip(summary, max_summary).replace("\n", " "))
-        content = item.get("content") or ""
-        if max_content and content:
-            if unescape:
-                content = unescape_markdown(content)
-            lines.append("   --- content ---")
-            lines.append(_clip(content, max_content))
+        if max_content:
+            content = _content_text(item.get("content"), unescape)
+            if content:
+                lines.append("   --- content ---")
+                lines.append(_clip(content, max_content))
         blocks.append("\n".join(lines))
     return "\n\n".join(blocks)
 
@@ -551,20 +611,128 @@ def empty_exit(args: argparse.Namespace) -> int:
     return override if 0 <= override <= 125 else EXIT_EMPTY
 
 
+def validate_image_url(url: str) -> str:
+    """The query image URL for image_to_image: http(s), a host, no credentials."""
+    url = url.strip()
+    if len(url) > MAX_IMAGE_URL_CHARS:
+        raise DsError(
+            "--image-url is %d chars, max %d" % (len(url), MAX_IMAGE_URL_CHARS), EXIT_USAGE
+        )
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise DsError("--image-url must be an absolute http(s) URL", EXIT_USAGE)
+    if parsed.username or parsed.password:
+        raise DsError("--image-url must not contain credentials", EXIT_USAGE)
+    return url
+
+
+def load_image_base64(path: str) -> str:
+    """Read a local query image and return standard base64 (no data: prefix)."""
+    try:
+        size = os.path.getsize(path)
+    except OSError as exc:
+        raise DsError("cannot read --image %s: %s" % (path, exc), EXIT_USAGE)
+    if size > MAX_IMAGE_BYTES:
+        raise DsError(
+            "--image %s is %.1f MiB, max %d MiB"
+            % (path, size / 1048576.0, MAX_IMAGE_BYTES // 1048576),
+            EXIT_USAGE,
+        )
+    try:
+        with open(path, "rb") as fh:
+            raw = fh.read(MAX_IMAGE_BYTES + 1)
+    except OSError as exc:
+        raise DsError("cannot read --image %s: %s" % (path, exc), EXIT_USAGE)
+    if len(raw) > MAX_IMAGE_BYTES:
+        raise DsError(
+            "--image %s exceeds the %d MiB limit" % (path, MAX_IMAGE_BYTES // 1048576),
+            EXIT_USAGE,
+        )
+    if not raw:
+        raise DsError("--image %s is empty" % path, EXIT_USAGE)
+    return base64.b64encode(raw).decode("ascii")
+
+
+def parse_region(raw: Optional[str]) -> Optional[Dict[str, float]]:
+    """--region x_min,y_min,x_max,y_max in relative coordinates 0..1."""
+    if not raw:
+        return None
+    parts = [part.strip() for part in raw.split(",")]
+    if len(parts) != 4:
+        raise DsError("--region needs x_min,y_min,x_max,y_max (four numbers, 0..1)", EXIT_USAGE)
+    try:
+        x_min, y_min, x_max, y_max = (float(part) for part in parts)
+    except ValueError:
+        raise DsError("--region values must be numbers", EXIT_USAGE)
+    for name, value in (("x_min", x_min), ("y_min", y_min), ("x_max", x_max), ("y_max", y_max)):
+        if not 0.0 <= value <= 1.0:
+            raise DsError("--region %s must be between 0 and 1" % name, EXIT_USAGE)
+    if x_max <= x_min or y_max <= y_min:
+        raise DsError("--region needs x_max > x_min and y_max > y_min", EXIT_USAGE)
+    return {"x_min": x_min, "y_min": y_min, "x_max": x_max, "y_max": y_max}
+
+
 def cmd_search(args: argparse.Namespace, candidates: List[Tuple[str, str]]) -> int:
-    query = args.query.strip()
-    if not query:
-        raise DsError("query is empty", EXIT_USAGE)
+    has_image = bool(args.image or args.image_url)
+    search_type = args.search_type or ("image_to_image" if has_image else "text")
+    query = (args.query or "").strip()
+
+    if search_type == "image_to_image":
+        if has_image and args.image and args.image_url:
+            raise DsError("image_to_image takes exactly one of --image or --image-url", EXIT_USAGE)
+        if not has_image:
+            raise DsError(
+                "image_to_image needs one of --image FILE or --image-url URL", EXIT_USAGE
+            )
+    else:
+        if has_image:
+            raise DsError(
+                "--image / --image-url are only for --type image_to_image", EXIT_USAGE
+            )
+        if args.region:
+            raise DsError("--region is only for --type image_to_image", EXIT_USAGE)
+        if not query:
+            raise DsError("query is empty", EXIT_USAGE)
+    if search_type == "text_to_image" and has_image:
+        raise DsError("text_to_image takes a query only, not an image", EXIT_USAGE)
+
     if len(query) > MAX_QUERY_CHARS:
         raise DsError("query is %d chars, max %d" % (len(query), MAX_QUERY_CHARS), EXIT_USAGE)
     if not 1 <= args.count <= MAX_COUNT:
         raise DsError("--count must be 1..%d" % MAX_COUNT, EXIT_USAGE)
+    ori_question = (args.ori_question or "").strip()
+    if args.ori_question is not None and not ori_question:
+        raise DsError("--ori-question is empty", EXIT_USAGE)
+    if len(ori_question) > MAX_QUERY_CHARS:
+        raise DsError(
+            "--ori-question is %d chars, max %d" % (len(ori_question), MAX_QUERY_CHARS),
+            EXIT_USAGE,
+        )
 
-    payload: Dict[str, Any] = {"query": query, "count": args.count}
+    payload: Dict[str, Any] = {"count": args.count}
+    if search_type != "text":
+        payload["type"] = search_type
+    if query:
+        payload["query"] = query
+    image_obj: Optional[Dict[str, Any]] = None
+    if search_type == "image_to_image":
+        if args.image_url:
+            image_obj = {"url": validate_image_url(args.image_url)}
+        else:
+            image_obj = {"base64": load_image_base64(args.image)}
+        region = parse_region(args.region)
+        if region:
+            image_obj["region"] = region
+        payload["image"] = image_obj
+        if len(json.dumps(payload).encode("utf-8")) > MAX_REQUEST_BYTES:
+            raise DsError(
+                "request body exceeds the %d MiB limit" % (MAX_REQUEST_BYTES // 1048576),
+                EXIT_USAGE,
+            )
     if args.need_content:
         payload["need_content"] = True
-    if args.ori_question:
-        payload["ori_question"] = args.ori_question
+    if ori_question:
+        payload["ori_question"] = ori_question
     if args.localization:
         payload["localization"] = args.localization
 
@@ -572,12 +740,19 @@ def cmd_search(args: argparse.Namespace, candidates: List[Tuple[str, str]]) -> i
     cache_parts = [
         "search",
         args.base_url,
+        search_type,
         query,
         args.count,
         bool(args.need_content),
-        args.ori_question or "",
+        ori_question,
         args.localization or "",
     ]
+    if image_obj is not None:
+        cache_parts.append(
+            hashlib.sha256(
+                json.dumps(image_obj, sort_keys=True).encode("utf-8")
+            ).hexdigest()
+        )
     data = cache_get(cache_parts, ttl)
     if data is None:
         data, _label = call_with_fallback(
@@ -717,8 +892,21 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version="dssearch " + VERSION)
     sub = parser.add_subparsers(dest="command")
 
-    search = sub.add_parser("search", parents=[common], help="find web pages")
-    search.add_argument("query")
+    search = sub.add_parser("search", parents=[common], help="find web pages or images")
+    search.add_argument("query", nargs="?", default="", help="search query (optional for --type image_to_image)")
+    search.add_argument(
+        "--type", dest="search_type", choices=SEARCH_TYPES, default=None,
+        help="text (default), text_to_image, or image_to_image (implied by --image/--image-url)",
+    )
+    search.add_argument("--image-url", help="query image URL, for --type image_to_image")
+    search.add_argument(
+        "--image", metavar="FILE",
+        help="local query image file, sent as base64 (JPEG/PNG/GIF/WebP, max 32 MiB)",
+    )
+    search.add_argument(
+        "--region", metavar="X_MIN,Y_MIN,X_MAX,Y_MAX",
+        help="crop region of the query image, relative coordinates 0..1",
+    )
     search.add_argument("-n", "--count", type=int, default=10, help="1..50, default %(default)s")
     search.add_argument("-c", "--content", dest="need_content", action="store_true", help="ask for page content")
     search.add_argument("--ori-question", help="the user's original question (helps query understanding)")

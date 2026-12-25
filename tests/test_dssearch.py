@@ -232,9 +232,188 @@ class TestSearch(unittest.TestCase):
 
     def test_query_length_limit(self):
         with mock.patch.object(dssearch, "post_json", side_effect=AssertionError("no network")):
-            code, _, err = run(["search", "x" * 129])
+            code, _, err = run(["search", "x" * (dssearch.MAX_QUERY_CHARS + 1)])
         self.assertEqual(code, dssearch.EXIT_USAGE)
-        self.assertIn("max 128", err)
+        self.assertIn("max %d" % dssearch.MAX_QUERY_CHARS, err)
+
+    def test_query_up_to_api_limit_is_accepted(self):
+        with mock.patch.object(dssearch, "post_json",
+                               return_value=(200, {}, json.dumps(SEARCH_BODY).encode())):
+            code, _, _ = run(["search", "x" * 10000])
+        self.assertEqual(code, 0)
+
+
+IMAGE_BODY = {
+    "type": "text_to_image",
+    "results": [
+        {
+            "image": {
+                "originurl": "https://img.example.com/poster.png",
+                "image_alt": "DeepSeek V4 release poster",
+                "url": "https://example.com/image/tok",
+                "thumbnail_url": "https://example.com/image/thumb",
+            },
+            "rerank_score": 2.1,
+            "title": "DeepSeek V4 release poster",
+            "url": "https://example.com/posters/deepseek-v4",
+            "summary": "A poster for the DeepSeek V4 release.",
+            "content": [
+                {"type": "text", "text": "DeepSeek V4 is now available."},
+                {"type": "image", "img_url": "https://img.example.com/poster.png",
+                 "img_alt": "poster"},
+            ],
+            "site_name": "Example News",
+            "date": "2026-06-01T08:00:00+08:00",
+            "authority": 2,
+        }
+    ],
+}
+
+
+class TestImageSearch(unittest.TestCase):
+    def _capture(self, argv):
+        seen = {}
+
+        def fake_post(url, payload, headers, timeout, proxy):
+            seen.update(payload)
+            return 200, {}, json.dumps(IMAGE_BODY).encode()
+
+        with mock.patch.object(dssearch, "post_json", side_effect=fake_post):
+            code, out, err = run(argv)
+        return code, out, err, seen
+
+    def test_text_to_image_request(self):
+        code, out, err, seen = self._capture(
+            ["search", "DeepSeek V4 poster", "--type", "text_to_image", "-n", "5"]
+        )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(seen, {"type": "text_to_image", "query": "DeepSeek V4 poster", "count": 5})
+        self.assertIn("image: https://example.com/image/tok", out)
+        self.assertIn("thumb: https://example.com/image/thumb", out)
+        self.assertIn("origin: https://img.example.com/poster.png", out)
+        self.assertIn("alt: DeepSeek V4 release poster", out)
+
+    def test_image_to_image_by_url(self):
+        code, out, err, seen = self._capture(
+            ["search", "same style", "--image-url", "https://example.com/q.webp"]
+        )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(seen["type"], "image_to_image")
+        self.assertEqual(seen["image"], {"url": "https://example.com/q.webp"})
+        self.assertEqual(seen["query"], "same style")
+
+    def test_image_to_image_query_is_optional(self):
+        code, _, err, seen = self._capture(
+            ["search", "--image-url", "https://example.com/q.png"]
+        )
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("query", seen)
+
+    def test_image_to_image_base64_and_region(self):
+        import tempfile
+        with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as fh:
+            fh.write(b"\x89PNG\r\n\x1a\n" + b"\x00" * 16)
+            path = fh.name
+        try:
+            code, _, err, seen = self._capture(
+                ["search", "--image", path, "--region", "0.1,0.2,0.9,0.8"]
+            )
+        finally:
+            os.unlink(path)
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("data:", seen["image"]["base64"])
+        self.assertTrue(seen["image"]["base64"].startswith("iVBOR"))
+        self.assertEqual(
+            seen["image"]["region"],
+            {"x_min": 0.1, "y_min": 0.2, "x_max": 0.9, "y_max": 0.8},
+        )
+
+    def test_image_field_rejected_for_text_search(self):
+        with mock.patch.object(dssearch, "post_json", side_effect=AssertionError("no network")):
+            code, _, err = run(["search", "q", "--image-url", "https://example.com/q.png",
+                                "--type", "text"])
+        self.assertEqual(code, dssearch.EXIT_USAGE)
+        self.assertIn("image_to_image", err)
+
+    def test_image_to_image_needs_an_image(self):
+        with mock.patch.object(dssearch, "post_json", side_effect=AssertionError("no network")):
+            code, _, err = run(["search", "q", "--type", "image_to_image"])
+        self.assertEqual(code, dssearch.EXIT_USAGE)
+        self.assertIn("--image", err)
+
+    def test_image_url_validation(self):
+        with mock.patch.object(dssearch, "post_json", side_effect=AssertionError("no network")):
+            code, _, err = run(["search", "--image-url", "https://u:p@example.com/q.png"])
+            self.assertEqual(code, dssearch.EXIT_USAGE)
+            self.assertIn("credentials", err)
+            code, _, err = run(["search", "--image-url", "ftp://example.com/q.png"])
+            self.assertEqual(code, dssearch.EXIT_USAGE)
+            self.assertIn("http(s)", err)
+            code, _, err = run(["search", "--image-url",
+                                "https://example.com/" + "a" * 8200])
+            self.assertEqual(code, dssearch.EXIT_USAGE)
+            self.assertIn("max 8192", err)
+
+    def test_region_validation(self):
+        with mock.patch.object(dssearch, "post_json", side_effect=AssertionError("no network")):
+            for bad, needle in (
+                ("0.9,0.2,0.1,0.8", "x_max > x_min"),
+                ("0,0,1", "four numbers"),
+                ("-0.1,0,1,1", "between 0 and 1"),
+                ("a,b,c,d", "numbers"),
+            ):
+                code, _, err = run(["search", "--image-url", "https://example.com/q.png",
+                                    "--region=" + bad])
+                self.assertEqual(code, dssearch.EXIT_USAGE, bad)
+                self.assertIn(needle, err)
+
+    def test_image_content_segments_rendered_with_content_flag(self):
+        code, out, err, _ = self._capture(
+            ["search", "poster", "--type", "text_to_image", "-c"]
+        )
+        self.assertEqual(code, 0, err)
+        self.assertIn("--- content ---", out)
+        self.assertIn("DeepSeek V4 is now available.", out)
+        self.assertIn("[image: poster] https://img.example.com/poster.png", out)
+
+    def test_image_content_hidden_without_content_flag(self):
+        code, out, _, _ = self._capture(["search", "poster", "--type", "text_to_image"])
+        self.assertEqual(code, 0)
+        self.assertNotIn("DeepSeek V4 is now available.", out)
+        self.assertIn("DeepSeek V4 release poster", out)
+
+    def test_oversized_image_is_usage_error(self):
+        import tempfile
+        old = dssearch.MAX_IMAGE_BYTES
+        with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as fh:
+            fh.write(b"x" * 1024)
+            path = fh.name
+        try:
+            dssearch.MAX_IMAGE_BYTES = 512
+            with mock.patch.object(dssearch, "post_json", side_effect=AssertionError("no network")):
+                code, _, err = run(["search", "--image", path])
+        finally:
+            dssearch.MAX_IMAGE_BYTES = old
+            os.unlink(path)
+        self.assertEqual(code, dssearch.EXIT_USAGE)
+        self.assertIn("max", err)
+
+    def test_413_maps_to_usage_error(self):
+        body = json.dumps({"error": {"message": "request body too large"}}).encode()
+        with mock.patch.object(dssearch, "post_json", return_value=(413, {}, body)):
+            code, _, err = run(["search", "q", "--retries", "1"])
+        self.assertEqual(code, dssearch.EXIT_USAGE)
+        self.assertIn("too large", err)
+
+    def test_503_is_retried(self):
+        responses = [
+            (503, {}, b'{"error":{"message":"image preprocessing busy"}}'),
+            (200, {}, json.dumps(IMAGE_BODY).encode()),
+        ]
+        with mock.patch.object(dssearch, "post_json", side_effect=lambda *a, **kw: responses.pop(0)), \
+                mock.patch.object(dssearch.time, "sleep"):
+            code, _, _ = run(["search", "poster", "--type", "text_to_image", "--retries", "2"])
+        self.assertEqual(code, 0)
 
 
 class TestErrors(unittest.TestCase):

@@ -127,6 +127,12 @@ dssearch search "anything" --json | jq -r '.results[].url'
 dssearch search 'foo site:github.com OR site:huggingface.co lang:en after:2025'
 dssearch search '"exact phrase" -site:medium.com'
 
+# image search: text-to-image, then image-to-image (by URL or local file)
+dssearch search "DeepSeek V4 release poster" --type text_to_image -n 5
+dssearch search "same style poster" --image-url https://example.com/q.webp
+dssearch search --image ./query.png -n 5
+dssearch search --image ./query.png --region 0.15,0.10,0.85,0.90 -n 5
+
 # read one page
 dssearch fetch https://api-docs.deepseek.com/guides/search
 dssearch fetch https://example.com/article --max-content-chars 300   # first 300 chars
@@ -148,6 +154,35 @@ dssearch doctor --probe   # make one real request
 
 `--json` prints the raw API response untouched. Page content is only shown with `-c` (search),
 so a summary never silently balloons into a whole page.
+
+### Image search
+
+`--type text_to_image` searches for images by description. `--type image_to_image` searches by
+an image — pass **exactly one** of `--image-url URL` or `--image FILE` (sent as base64, no
+`data:` prefix), optionally with `--region X_MIN,Y_MIN,X_MAX,Y_MAX` (relative coordinates 0..1)
+to search only a crop. `--image-url` / `--image` imply `--type image_to_image`; the text `query`
+is optional there and acts as an auxiliary hint. Passing an image to any other type is a
+usage error, not a silent ignore.
+
+```
+1. DeepSeek V4 release poster  [score 2.10]
+   https://example.com/posters/deepseek-v4
+   image: https://example.com/image/<token>
+   thumb: https://example.com/image/<thumbnail-token>
+   origin: https://img.example.com/poster.png
+   alt: DeepSeek V4 release poster
+   2026-06-01T08:00:00+08:00 · Example News · authority 2
+   A poster for the DeepSeek V4 release.
+```
+
+Limits (from the API docs): JPEG / PNG / GIF (first frame) / WebP, 10–8192 px per side,
+≤ 32 MiB decoded, `--image-url` ≤ 8192 chars and http(s) only, request body ≤ 48 MiB.
+`dssearch` checks the file size, URL and region **before** sending, so a bad image costs no call.
+
+`image.url` / `image.thumbnail_url` are temporary DeepSeek links — usable directly in an `<img>`
+tag, no API key, not billed, expire after 7 days (410) — treat them as opaque strings.
+With `-c`, image-search `content` is a list of text/image segments; `dssearch` renders them as
+text lines with `[image: alt] url` markers.
 
 ### Fetch output is real Markdown, not escaped Markdown
 
@@ -181,15 +216,17 @@ cached — "found nothing" is never remembered as an answer.
 | Code | Meaning |
 |---|---|
 | 0 | success |
-| 2 | bad arguments (empty/over-128-char query, `count` out of 1..50, invalid URL) |
-| 3 | auth or balance (401 / 402 / 403) |
+| 2 | bad arguments (empty/over-10000-char query, `count` out of 1..50, invalid URL, oversized or invalid image/region, 413 body too large) |
+| 3 | auth or balance (401 / 402 insufficient balance / 403) |
 | 4 | rate limited (429 after retries) |
 | 5 | upstream error (non-retryable 4xx / 5xx) |
 | 6 | success but nothing found (empty results, or a page with no extractable text) — override with `--empty-exit N` or `DSSEARCH_EMPTY_EXIT=N` |
 | 7 | network error (unreachable, timeout) |
 
 Retries use backoff on 408 / 429 / 5xx and network errors (2 attempts by default,
-`Retry-After` honoured); other 4xx are **not** retried, so a bad request costs one call.
+`Retry-After` honoured); 503 (image preprocessing busy) and 504 (downstream timeout) are
+retried with the rest of the 5xx family. Other 4xx are **not** retried, so a bad request costs one call.
+A 400 with `Content Exists Risk` means the query image was blocked by content review.
 An empty result is exit 6 — a caller can tell "no matches" from "broken". Tools that render any
 non-zero exit as a red failure can pass `--empty-exit 0`.
 
@@ -212,6 +249,10 @@ time for another attempt, so the worst case is bounded instead of `timeout × re
 
 search -n/--count N    1..50, default 10
        -c/--content     request page content (need_content=true)
+       --type TYPE      text (default) | text_to_image | image_to_image
+       --image-url URL  query image URL (image_to_image)
+       --image FILE     local query image, sent as base64 (image_to_image)
+       --region X,Y,X,Y crop region 0..1 (image_to_image)
        --ori-question   the user's original question, improves query understanding
        --localization   an IP used to localize results
        --max-summary-chars N   default 800, 0 = unlimited
@@ -226,23 +267,27 @@ fetch  --max-content-chars N  default 0 = whole page
 ## Upstream facts worth knowing
 
 - Billed per **successful** request, $0.75 / 1000 — not per token, not per result.
-  Failed calls, empty results and timeouts are free.
-- Rate limit is **per account, 5 QPS** for search and 5 QPS for fetch (separate quotas).
+  Failed calls, empty results, timeouts and image searches that fail before the search
+  (unavailable/invalid query image) are free. Text and image search share one price.
+- Rate limit is **per account, 100 QPS** for search — text and image search share that quota.
   Using a different key does not raise it.
-- `query` is 1–128 Unicode characters and may not be all whitespace.
+- `query` (and `ori_question`) is 1–10000 Unicode characters and may not be all whitespace.
 - `fetch` takes http/https only, with a host and no credentials in the URL.
 - `rerank_score` is 0–3 (≥ 1.5 = high quality); `authority` is 0–4 (≥ 3 = highly authoritative).
+- `date` is RFC 3339 in UTC+8 (e.g. `2026-06-01T08:00:00+08:00`), or null when unknown.
 
 ## Tests
 
 Offline, no network, no API key, everything mocked:
 
 ```bash
-python3 -m unittest discover -s tests -v     # 68 tests
+python3 -m unittest discover -s tests -v     # 82 tests
 ```
 
 `tests/test_dssearch.py` mocks the HTTP call and covers request bodies/headers, optional-field
 pass-through, empty-result exit code, error-code mapping, 429 retry + `Retry-After`, no-retry on
+image-search request shaping (text_to_image / image_to_image, base64, region, URL validation,
+content segments), 413 → exit 2, 503 retry,
 400, key resolution order and 401 fallback (including "an explicit key never silently falls back"),
 truncation, JSON mode and URL validation.
 
